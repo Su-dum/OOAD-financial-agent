@@ -82,16 +82,22 @@ _SYSTEM_PROMPT = (
     "必须遵守以下硬性规则，违反任何一条都视为失败：\n"
     "1. 只能使用【给定证据列表】中的信息，不得引入任何外部知识或常识推断具体事实。\n"
     "2. 每个结论性判断都必须引用证据编号，格式如 [1]、[3]。\n"
-    "3. 如果证据不足以判断成因，必须把 insufficient_evidence 设为 true，并在 conclusion 中直说"
-    "「现有证据不足以确证成因」。\n"
-    "4. 不要把相关性说成因果性。禁止使用「因此必然」「可以确定是」这类表述。\n"
-    "5. 只输出 JSON，不要输出任何解释性文字。"
+    "3. **先给结论**：只要证据能支撑部分判断，就直接写出可下的结论；"
+    "把不确定性放进 `confidence_note`（一句话说明可信度依据与适用范围），"
+    "而不是在正文里反复否定自己。\n"
+    "4. **禁止**把「现有证据不足以确证成因」当作结论的固定结尾。"
+    "只有当证据与本次事件**完全无关**时，才把 insufficient_evidence 设为 true，"
+    "并用一句话说明还缺哪类信息。\n"
+    "5. 不要把相关性说成因果性。禁止使用「因此必然」「可以确定是」这类表述，"
+    "改用「更可能与…相关」「需结合…验证」。\n"
+    "6. 只输出 JSON，不要输出任何解释性文字。"
 )
 
 _JSON_SCHEMA_HINT = """请严格按以下 JSON 结构输出：
 {
-  "conclusion": "3~5 句中文结论，每句判断后面用 [编号] 标注依据",
+  "conclusion": "3~5 句中文结论，先给结论，每句判断后面用 [编号] 标注依据",
   "confidence": 0.0 到 1.0 之间的数字,
+  "confidence_note": "一句话说明本结论的可信度依据与适用范围（正向描述，如「基于近 240 个交易日的区间统计与 3 条公告，时点可对应，但缺资金流数据」）",
   "cited_evidence_ids": [引用的证据编号整数数组],
   "insufficient_evidence": true 或 false,
   "hypotheses": ["仍然只是推测、但值得进一步验证的说法（可为空数组）"]
@@ -203,6 +209,9 @@ class LLMConclusionWriter:
             model=getattr(getattr(self.client, "config", None), "model", ""),
             cited_evidence_ids=cited,
             insufficient_evidence=bool(payload.get("insufficient_evidence")),
+            # 「可信度说明」单独放一个字段：让否定/限定语离开结论正文，
+            # 用户看到的是结论 + 一句可信度依据，而不是满篇「无法判断」
+            confidence_note=str(payload.get("confidence_note") or "").strip()[:160],
             degraded=False,
         )
 

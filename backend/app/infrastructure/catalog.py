@@ -26,6 +26,8 @@ class CsvStockCatalog:
                              else DEFAULT_INDUSTRY_CSV)
         self._by_code: dict[str, dict] = {}
         self._industries: dict[str, dict] = {}
+        self._names: Optional[dict[str, str]] = None       # 名称 -> 代码
+        self._names_by_len: list[str] = []
         self._loaded = False
         self._industries_loaded = False
 
@@ -60,6 +62,58 @@ class CsvStockCatalog:
 
     def name_of(self, code: str) -> str:
         return self.get(code).get("name") or ""
+
+    # ---------------- 名称 -> 代码（自然语言追问用） ----------------
+    def _ensure_names(self) -> None:
+        if self._names is not None:
+            return
+        self._load()
+        names: dict[str, str] = {}
+        for code, row in self._by_code.items():
+            n = (row.get("name") or "").strip()
+            if n and n not in names:          # 重名取先出现的（极少）
+                names[n] = code
+        self._names = names
+        # 长名优先：先匹配「平安银行」再匹配更短的词，避免被短名截断
+        self._names_by_len = sorted(names, key=len, reverse=True)
+
+    def find_codes_by_name(self, text: str, limit: int = 3,
+                           min_len: int = 2) -> list[str]:
+        """从一段自然语言里找出提到的股票代码（按**名称**匹配）。
+
+        为什么需要：用户追问时说的是「平安银行」而不是 000001。
+        只认代码会让「和某某比」这类问题拿不到对方的证据，答案就只能说
+        「没有该股票的数据」。
+
+        规则：
+          - 长名优先、命中区间不重叠（避免「平安银行」里再匹配出别的短名）
+          - 至少有 1 个中文/字符长度，短于 `min_len` 的名字不参与
+          - 最多返回 `limit` 个，按在文中出现的位置排序
+        """
+        s = str(text or "")
+        if not s:
+            return []
+        self._ensure_names()
+        used = [False] * len(s)
+        hits: list[tuple[int, str]] = []
+        for name in self._names_by_len:
+            if len(name) < min_len:
+                break                          # 已按长度降序，后面只会更短
+            start = 0
+            while True:
+                i = s.find(name, start)
+                if i < 0:
+                    break
+                j = i + len(name)
+                if not any(used[i:j]):
+                    for k in range(i, j):
+                        used[k] = True
+                    code = self._names[name]
+                    if all(code != c for _, c in hits):
+                        hits.append((i, code))
+                start = i + 1
+        hits.sort(key=lambda x: x[0])
+        return [c for _, c in hits[:limit]]
 
     def industry_of(self, code: str) -> str:
         return self.get(code).get("industry_l1_name") or ""

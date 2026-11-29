@@ -71,7 +71,7 @@
 | 市场冲击传导 | — | **−3.29%**（其中宁德 −3.53%） |
 | 历史最差 20 日窗口 | — | **−9.03%**（2026-09-01 ~ 09-29） |
 
-**验证**：361 个测试（40 公告 + 42 情景 + 33 调查规划 + 25 调度 + 23 追问 + 21 架构 + 21 预警 + 19 指标
+**验证**：377 个测试（40 公告 + 42 情景 + 33 调查规划 + 25 调度 + 23 追问 + 21 架构 + 21 预警 + 19 指标
 + 17 跨资产 + 16 任务 + 14 财务 + 14 LLM + 13 行业 + 13 运维 + 13 提醒 + 9 自动调查
 + 6 采集 + 5 兼容 + 4 并发）
 + pandas 独立实现交叉验证
@@ -157,7 +157,7 @@
 │   ├── verify_indicators.py    # 指标验收
 │   ├── check_llm.py            # LLM 连通性与抗幻觉自检
 │   └── probes/                 # 11 个数据源探针 + outputs/
-├── tests/                      # 19 个测试文件，361 个用例
+├── tests/                      # 19 个测试文件，377 个用例
 ├── data/
 │   ├── seed/                   # ✅ 提交：行业结构、股票映射 CSV
 │   ├── cache/market/           # ⛔ 忽略：行情缓存
@@ -239,7 +239,7 @@ python scripts/backfill_news.py --auto    # 新闻回溯补齐
 python scripts/backfill_news.py --stats   # 看库现状与保留策略
 python scripts/backfill_news.py --prune   # 按保留策略清理
 
-python -m pytest tests -q                 # 361 个测试
+python -m pytest tests -q                 # 377 个测试
 python scripts/verify_indicators.py       # 指标验收（命中缓存，秒级）
 ```
 

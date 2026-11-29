@@ -365,6 +365,8 @@ export interface ChatAnswerDTO {
     reason?: string;
     insufficient_evidence?: boolean;
     confidence?: number;
+    /** 一句话说明本结论的可信度依据与适用范围（替代正文里的否定套话） */
+    confidence_note?: string;
   };
 }
 

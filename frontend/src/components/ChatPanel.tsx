@@ -157,6 +157,11 @@ function AnswerBubble({
           <span className="badge warn" title={meta.reason ?? ""}>LLM 降级</span>
         )}
         {meta?.enabled && !meta.degraded && <span className="badge">LLM 归纳</span>}
+        {typeof meta?.confidence === "number" && (
+          <span className="badge" title="模型自评的结论可信度">
+            可信度 {Math.round(meta.confidence * 100)}%
+          </span>
+        )}
         {cited.length > 0 && (
           <span className="muted">
             依据：
@@ -168,6 +173,12 @@ function AnswerBubble({
           </span>
         )}
       </div>
+
+      {meta?.confidence_note && (
+        <p className="confidence-note" title="结论的可信度依据与适用范围">
+          可信度说明：{meta.confidence_note}
+        </p>
+      )}
 
       {answer?.applied && answer.applied.length > 0 && (
         <ul className="applied">

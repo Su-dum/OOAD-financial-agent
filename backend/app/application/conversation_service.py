@@ -41,6 +41,65 @@ _INTENTS = (
 # 「把阈值改成 3%」这类条件修改
 _THRESHOLD_RE = re.compile(
     r"(跌幅|下跌|涨跌幅|涨幅|阈值)[^0-9%]{0,8}(\d+(?:\.\d+)?)\s*%")
+
+# 中文数字：用户会说「百分之三」「涨百分之五」「三点五」，正则只认阿拉伯数字会漏
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_NUM_CHARS = "".join(_CN_DIGITS) + "十点"
+_THRESHOLD_WORDS = ("跌幅", "下跌", "涨跌幅", "涨幅", "阈值", "提醒")
+_SURGE_WORDS = ("涨幅", "上涨", "涨到", "涨", "向上")
+_DROP_WORDS = ("跌幅", "下跌", "跌到", "跌破", "跌")
+
+
+def _cn_int(s: str) -> Optional[int]:
+    """「三」「十五」「二十」这类中文整数 -> int。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if "十" in s:
+        a, _, b = s.partition("十")
+        tens = _CN_DIGITS.get(a, 1) if a else 1
+        ones = _CN_DIGITS.get(b, 0) if b else 0
+        return tens * 10 + ones
+    if len(s) == 1:
+        return _CN_DIGITS.get(s)
+    return None
+
+
+def _cn_float(s: str) -> Optional[float]:
+    """中文数字（可带「点」）-> float，如 三 -> 3、三点五 -> 3.5。"""
+    s = (s or "").strip().replace("．", ".")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    if "点" in s:
+        a, _, b = s.partition("点")
+        head = _cn_int(a) or 0
+        frac_digits = "".join(str(_CN_DIGITS[c]) for c in b if c in _CN_DIGITS)
+        return float(f"{head}.{frac_digits}") if frac_digits else float(head)
+    n = _cn_int(s)
+    return float(n) if n is not None else None
+
+
+def _extract_percent(text: str) -> Optional[float]:
+    """从一句话里抽出百分比数值（支持 3% / 百分之三 / 3 个点）。"""
+    q = str(text or "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", q)
+    if m:
+        return float(m.group(1))
+    m = re.search(rf"百分之\s*([{_CN_NUM_CHARS}0-9.]+)", q)
+    if m:
+        return _cn_float(m.group(1))
+    m = re.search(r"(\d+(?:\.\d+)?)\s*个?\s*点", q)
+    if m:
+        return float(m.group(1))
+    return None
+
 _RANGE_RE = re.compile(r"近\s*(\d+|一|三|六|十二|半)\s*(个月|月|年|周)")
 _RANGE_WORDS = {"一": 1, "三": 3, "六": 6, "十二": 12, "半": 6}
 _CODE_RE = re.compile(r"(?<!\d)([036][0-9]{5})(?!\d)")
@@ -138,10 +197,15 @@ class ConversationAgent:
         out: list[dict] = []
 
         m = _THRESHOLD_RE.search(q)
-        if m:
-            pct = float(m.group(2)) / 100.0
+        pct_num = float(m.group(2)) if m else _extract_percent(q)
+        # 只有「阈值类关键词 + 一个百分数」同时出现才算改阈值，
+        # 否则「近 3 个月」里的 3 会被误当成阈值
+        if pct_num is not None and any(w in q for w in _THRESHOLD_WORDS):
+            pct = pct_num / 100.0
             if 0.005 <= pct <= 0.30:
-                is_surge = any(k in m.group(1) for k in ("涨",)) and "跌" not in m.group(1)
+                has_surge = any(w in q for w in _SURGE_WORDS)
+                has_drop = any(w in q for w in _DROP_WORDS)
+                is_surge = has_surge and not has_drop
                 key = "surge" if is_surge else "drop"
                 out.append(dict(
                     type="set_alert", rule_type="threshold_pct_change",
@@ -204,6 +268,71 @@ class ConversationAgent:
                     title="相对表现与相关性",
                     published_at=snap.end,
                     excerpt=self._cross_sentence(snap.cross), confidence=1.0))
+
+            # 追问里提到的其它标的：把它们**自己的**指标与事件也补进来。
+            # 只给对比行是不够的——「平安银行怎么样」需要它的 ROE/回撤/事件，
+            # 否则模型只能说「没有该股票的数据」。
+            # 注意：这段**不依赖 cross**（没有跨资产分析器时也要能拿到对手数据）
+        for other in others[:2]:
+            meta_o = (self.catalog.get(other) if self.catalog else {}) or {}
+            name_o = meta_o.get("name") or ""
+            try:
+                ind_o = self.analyzer.analyze(other, ctx.start, ctx.end)
+            except Exception as e:                      # noqa: BLE001
+                self._log(f"  [chat] {other} 指标获取失败: {type(e).__name__}")
+                ind_o = None
+            if ind_o is not None:
+                snap.evidences.append(Evidence(
+                    kind="indicator", source=f"计算({ind_o.source})",
+                    title=f"{name_o or other} 区间行情与指标",
+                    published_at=ind_o.end,
+                    excerpt=self._indicator_sentence(ind_o), confidence=1.0))
+            if self.monitor is not None:
+                try:
+                    evs_o = self.monitor.scan(other, ctx.start, ctx.end)[:3]
+                except Exception as e:                  # noqa: BLE001
+                    self._log(f"  [chat] {other} 事件检测失败: {type(e).__name__}")
+                    evs_o = []
+                for ev in evs_o:
+                    snap.evidences.append(Evidence(
+                        kind="event", source=f"规则({ev.rule_name})",
+                        title=f"{name_o or other} {ev.trade_date} {ev.label}",
+                        url=getattr(ev, "source_url", None),
+                        published_at=ev.trade_date,
+                        excerpt=ev.detail, confidence=1.0))
+            # 公告与新闻都来自本地库（不联网），补上才能回答
+            # 「平安银行最近有什么公告」这类针对**非主标的**的问题
+            if self.notices is not None:
+                try:
+                    rows_o = self.notices.find_by_stock(
+                        other, start=ctx.start, end=ctx.end, limit=20)
+                    material_o = [n for n in rows_o if self._notice_material(n)]
+                    rows_o = (material_o or rows_o)[:3]
+                except Exception as e:                  # noqa: BLE001
+                    self._log(f"  [chat] {other} 公告读取失败: {type(e).__name__}")
+                    rows_o = []
+                for n in rows_o:
+                    t = clean_title(n.get("title") or "", n.get("name") or "")
+                    cat = classify_notice(n.get("notice_type") or "", t)
+                    snap.evidences.append(Evidence(
+                        kind="notice", source="巨潮/东财公告",
+                        title=f"{name_o or other} "
+                              + (f"[{cat.label}] " if cat else "") + t,
+                        url=n.get("url"), published_at=n.get("published_at"),
+                        excerpt="", confidence=1.0))
+            if self.news is not None:
+                try:
+                    news_o = self.news.find_by_stock(
+                        other, start=ctx.start, end=ctx.end, limit=2)
+                except Exception as e:                  # noqa: BLE001
+                    self._log(f"  [chat] {other} 新闻检索失败: {type(e).__name__}")
+                    news_o = []
+                for n in news_o:
+                    snap.evidences.append(Evidence(
+                        kind="news", source=n.get("source") or "新闻",
+                        title=f"{name_o or other} {n.get('title') or ''}",
+                        url=n.get("url"), published_at=n.get("published_at"),
+                        excerpt="", confidence=0.9))
 
         if self.monitor is not None:
             try:
@@ -281,13 +410,12 @@ class ConversationAgent:
 
         if intent == "reason":
             if snap.notices or snap.news:
-                parts.append("从时间先后看，上述公告/新闻与价格变化同期出现，"
-                             "但同期不代表因果：本系统只能说明「发生了什么」，"
-                             "无法证明「是它导致的」，需结合行业与大盘走势进一步验证。")
+                parts.append("从时间先后看，上述公告/新闻与价格变化同期出现。"
+                             "可信度：同期不等于因果，建议再结合行业指数与大盘走势确认。")
             else:
-                parts.append("该窗口内没有检索到可核实的公告或新闻，"
-                             "暂不能给出成因判断；这类异动可能与行业或大盘联动有关，"
-                             "建议扩大检索窗口或做行业对比。")
+                parts.append("该窗口内没有检索到相关公告或新闻；"
+                             "这类异动更可能与行业或大盘联动有关，"
+                             "可扩大时间窗或做行业对比再看。")
         elif intent == "compare" and snap.cross:
             parts.append(self._cross_sentence(snap.cross))
         elif intent == "notice" and notice_material:
@@ -312,14 +440,23 @@ class ConversationAgent:
         "你是严谨的中文金融分析助手，基于给定证据回答用户的追问。硬性规则：\n"
         "1. 只能使用【证据列表】中的信息，不得引入外部知识或编造具体事实。\n"
         "2. 每个结论性判断后面必须标注证据编号，如 [1][3]。\n"
-        "3. 证据不足时必须直说「现有证据不足以确证」，不得臆测。\n"
-        "4. 不要用「因此必然」「可以确定是」这类因果断言。\n"
-        "5. 只输出 JSON。"
+        "3. **先给结论，再谈边界**：只要证据能支撑部分判断，就直接回答，"
+        "把不确定性写进 `confidence_note` 字段，而不是在正文里否定自己。\n"
+        "4. **禁止**把「现有证据不足以确证」「无法判断」「不构成因果关系」这类否定句"
+        "当作结尾套话反复使用；只有当证据与问题**完全无关**时，才在正文用一句话说明缺什么，"
+        "并明确指出还需要哪类信息。\n"
+        "5. 不写「因此必然」「可以确定是」这类绝对因果，改用「更可能与…相关」「需结合…验证」。\n"
+        "6. 前瞻性问题（如「现在该不该买」）不要拒绝回答：给出**基于证据的倾向性判断 + "
+        "适用条件**，并说明这是历史统计口径、不构成投资建议。\n"
+        "7. 只输出 JSON。"
     )
 
     def _ask_llm(self, question: str, snap: Snapshot, ctx: ChatContext,
                  template: str, actions: Sequence[dict] = ()) -> Optional[dict]:
-        evs = snap.evidences[:15]
+        # 涉及多只票时证据更多，上限要放宽——否则后补的对手数据会被截掉，
+        # 模型又会说「没有该股票的数据」（这个坑实测踩过）
+        multi = bool(snap.cross and len(snap.cross.get("assets") or []) > 1)
+        evs = snap.evidences[:(24 if multi else 15)]
         lines = []
         for i, e in enumerate(evs, 1):
             when = e.published_at or "时间未知"
@@ -332,8 +469,19 @@ class ConversationAgent:
 
         done = "".join(f"- {a.get('describe')}\n" for a in actions
                        if a.get("type") == "set_alert")
+        # 明确告诉模型本次证据覆盖了哪些标的，否则它会以为只有主标的、
+        # 把「对手股票的数据」当成不存在（实测踩过）
+        covered = ""
+        if snap.cross and snap.cross.get("assets"):
+            bits = []
+            for a in snap.cross["assets"]:
+                nm = a.get("name") or ""
+                bits.append(f"{a.get('code')} {nm}".strip())
+            if len(bits) > 1:
+                covered = f"【本次证据覆盖的标的】{'、'.join(bits)}\n"
         prompt = (f"【标的】{snap.code} {snap.name}（{snap.industry or '未分类'}）\n"
-                  f"【区间】{snap.start} ~ {snap.end}\n"
+                  + covered
+                  + f"【区间】{snap.start} ~ {snap.end}\n"
                   + (f"【当前事件】{ctx.event}\n" if ctx.event else "")
                   + (f"【系统已执行的配置变更】\n{done}（不要回答「无法修改」）\n"
                      if done else "")
@@ -341,7 +489,11 @@ class ConversationAgent:
                   + f"【证据列表】（只能引用这些编号）\n"
                   + ("\n".join(lines) if lines else "（无可用证据）")
                   + f"\n\n【用户追问】{question}\n\n"
-                  + '请输出 JSON：{"answer": "3~5 句中文回答，判断后标注 [编号]", '
+                  + '请输出 JSON：{"answer": "3~5 句中文回答，先给结论，判断后标注 [编号]，'
+                    '不要用否定句收尾", '
+                    '"confidence_note": "一句话说明本结论的可信度依据与适用范围，'
+                    '例如「基于近 240 个交易日的区间统计，样本长度足够，但未含估值分位」，'
+                    '必须是正向描述，不能写「无法回答」", '
                     '"cited_evidence_ids": [整数数组], '
                     '"insufficient_evidence": true/false, '
                     '"confidence": 0~1}')
@@ -364,11 +516,14 @@ class ConversationAgent:
             return dict(answer=template, cited_evidence_ids=self._cited_ids(template),
                         meta=dict(enabled=True, degraded=True,
                                   reason="引用校验未通过"))
+        note = str(payload.get("confidence_note") or "").strip()
+        conf = payload.get("confidence")
         return dict(answer=answer, cited_evidence_ids=cited,
                     meta=dict(enabled=True, degraded=False,
                               insufficient_evidence=bool(
                                   payload.get("insufficient_evidence")),
-                              confidence=payload.get("confidence")))
+                              confidence_note=note[:160],
+                              confidence=conf))
 
     @staticmethod
     def _validate_citations(payload: dict, n: int) -> Optional[list]:
@@ -430,7 +585,13 @@ class ConversationAgent:
         return r + "。"
 
     def _other_codes(self, question: str, ctx: ChatContext) -> list[str]:
-        """追问里出现的其它股票代码（用于「和某某比」这类问题）。"""
+        """追问里出现的其它股票（用于「和某某比」「某某怎么样」这类问题）。
+
+        两种识别方式：
+          - **6 位代码**（问题 + 最近历史）：向后兼容，用户直接打代码时最快
+          - **股票名称**（只扫当前问题）：用户说「平安银行」也要能认出来，
+            否则跨资产证据进不来，答案只能回「没有该股票的数据」
+        """
         texts = [question or ""] + [str(t.get("content") or "")
                                     for t in (ctx.history or [])]
         found: list[str] = []
@@ -438,4 +599,12 @@ class ConversationAgent:
             for c in _CODE_RE.findall(t):
                 if c not in found:
                     found.append(c)
+        finder = getattr(self.catalog, "find_codes_by_name", None)
+        if finder is not None:
+            try:
+                for c in finder(question or ""):
+                    if c not in found:
+                        found.append(c)
+            except Exception as e:                      # noqa: BLE001
+                self._log(f"  [chat] 名称识别失败: {type(e).__name__}")
         return found

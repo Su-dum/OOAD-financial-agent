@@ -211,9 +211,13 @@ def test_answer_handles_no_data_gracefully():
     assert body["evidences"] == []
 
 
-def test_reason_intent_says_insufficient_when_nothing_found():
+def test_reason_intent_states_gap_without_cop_out():
+    """没查到信息时：如实说明缺什么 + 给出下一步，而不是用「无法判断」收尾。"""
     body = build().answer("为什么下跌？", CTX)
-    assert "不能给出成因判断" in body["answer"] or "无法证明" in body["answer"]
+    ans = body["answer"]
+    assert "没有检索到" in ans
+    assert ("扩大时间窗" in ans) or ("行业对比" in ans)
+    assert "无法证明" not in ans
 
 
 # ============================================================
@@ -272,3 +276,114 @@ def test_event_evidence_title_uses_chinese_label():
     assert titles, "应有事件类证据"
     assert "财报披露" in titles[0]
     assert "notice_earnings" not in titles[0]
+
+
+# ============================================================
+# 名称识别：追问里说「平安银行」而不是 000001（跨标的追问）
+# ============================================================
+class NameCatalog(StubCatalog):
+    """在 StubCatalog 上加名称索引（真实 CsvStockCatalog 的能力）。"""
+
+    NAMES = {"600519": "贵州茅台", "000001": "平安银行",
+             "600000": "浦发银行", "300750": "宁德时代"}
+
+    def get(self, code):
+        n = self.NAMES.get(str(code))
+        return dict(name=n, industry_l1_name="食品饮料") if n else {}
+
+    def name_of(self, code):
+        return self.NAMES.get(str(code), "")
+
+    def find_codes_by_name(self, text, limit=3, min_len=2):
+        hits = [(str(text).find(n), c) for c, n in self.NAMES.items()
+                if n and n in str(text)]
+        return [c for _, c in sorted(h for h in hits if h[0] >= 0)][:limit]
+
+
+def agent_with_names():
+    cat = NameCatalog()
+    return ConversationAgent(FinancialAnalyzer(StubMarket(catalog=cat), log=None),
+                             monitor=StubMonitor([]), notices=None, news=None,
+                             llm=None, catalog=cat, log=None)
+
+
+def test_name_in_question_is_resolved_to_other_codes():
+    """「和五粮液…」这类问题：名称要能被识别成代码。"""
+    agent = agent_with_names()
+    ctx = ChatContext(code="600519", start=DATES[0], end=DATES[-1])
+    assert agent._other_codes("平安银行怎么样", ctx) == ["000001"]
+    assert agent._other_codes("浦发银行 和 平安银行 哪个好", ctx) == ["600000", "000001"]
+
+
+def test_own_name_is_not_treated_as_other():
+    """问到主标的自己的名字时，不该被当成「其它标的」。"""
+    agent = agent_with_names()
+    ctx = ChatContext(code="600519", start=DATES[0], end=DATES[-1])
+    assert agent._other_codes("贵州茅台怎么样", ctx) == ["600519"]
+    # snapshot 里会被 `others = [c for c in others if c != ctx.code]` 过滤掉
+    snap = agent.snapshot(ctx, agent._other_codes("贵州茅台怎么样", ctx))
+    assert all("cross" != e.kind for e in snap.evidences)
+
+
+def test_code_still_works_alongside_names():
+    agent = agent_with_names()
+    ctx = ChatContext(code="600519", start=DATES[0], end=DATES[-1])
+    assert set(agent._other_codes("和 300750 对比一下", ctx)) == {"300750"}
+    assert set(agent._other_codes("和 300750 还有平安银行比", ctx)) == {"300750", "000001"}
+
+
+def test_other_stock_gets_its_own_indicator_evidence():
+    """提到的其它标的要有自己的指标证据，否则模型只能说「没有数据」。"""
+    agent = agent_with_names()
+    ctx = ChatContext(code="600519", start=DATES[0], end=DATES[-1])
+    snap = agent.snapshot(ctx, ["000001"])
+    titles = [e.title for e in snap.evidences]
+    assert any("平安银行" in t and "指标" in t for t in titles), titles
+    # 审计：主标的与对手各有一条 indicator 证据
+    assert sum(1 for e in snap.evidences if e.kind == "indicator") >= 2
+
+
+def test_agent_without_name_finder_does_not_crash():
+    """老 catalog 没有 find_codes_by_name 时要能降级（只认代码）。"""
+    agent = ConversationAgent(FinancialAnalyzer(StubMarket(), log=None),
+                              monitor=StubMonitor([]), notices=None, news=None,
+                              llm=None, catalog=StubCatalog(), log=None)
+    ctx = ChatContext(code="600519", start=DATES[0], end=DATES[-1])
+    assert agent._other_codes("平安银行怎么样", ctx) == []
+    assert agent._other_codes("和 300750 比", ctx) == ["300750"]
+
+
+# ============================================================
+# 改阈值：中文数字也要能识别（「百分之三」曾被漏掉）
+# ============================================================
+@pytest.mark.parametrize("question,params", [
+    ("把跌幅阈值改成 3%", {"drop": -0.03}),
+    ("把跌幅阈值改为百分之三", {"drop": -0.03}),          # 截图里失败的那句
+    ("把阈值改成百分之三点五", {"drop": -0.035}),
+    ("跌 3 个点提醒我", {"drop": -0.03}),
+    ("阈值改成百分之十五", {"drop": -0.15}),
+    ("涨百分之五提醒我", {"surge": 0.05}),
+])
+def test_threshold_parsing_accepts_chinese_numerals(question, params):
+    acts = build().parse_actions(question, "600519")
+    assert len(acts) == 1, acts
+    assert acts[0]["type"] == "set_alert"
+    assert acts[0]["params"] == params
+
+
+@pytest.mark.parametrize("question", [
+    "近 3 个月怎么样",        # 3 是区间月数，不是阈值
+    "最近表现如何",
+    "把跌幅阈值改成 50%",      # 超出 [0.5%, 30%]
+    "改成 0.2%",
+])
+def test_non_threshold_or_out_of_range_yields_no_alert_action(question):
+    acts = build().parse_actions(question, "600519")
+    assert all(a["type"] != "set_alert" for a in acts), acts
+
+
+def test_range_word_not_mistaken_for_threshold():
+    """「近 3 个月」只能产生 set_range，不能同时被当成改阈值。"""
+    acts = build().parse_actions("近 3 个月", "600519")
+    assert [a["type"] for a in acts] == ["set_range"]
+    assert acts[0]["days"] == 90

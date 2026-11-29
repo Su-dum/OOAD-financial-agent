@@ -291,6 +291,11 @@ h3 { font-size: 14px; color: var(--muted); margin: 18px 0 8px; }
 .msg.user .bubble { background: rgba(79, 140, 255, .14); border-color: rgba(79, 140, 255, .4); }
 .bubble .answer { margin: 0 0 8px; white-space: pre-wrap; }
 .answer-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+/* 「可信度说明」：把限定语从结论正文挪出来，单独一行浅色显示 */
+.confidence-note {
+  margin: 8px 0 0; font-size: 12px; line-height: 1.6; color: var(--muted);
+  border-left: 2px solid var(--line); padding-left: 8px;
+}
 .cite {
   background: transparent; border: 0; color: var(--accent); cursor: pointer;
   font-size: 12px; padding: 0 2px; font-variant-numeric: tabular-nums;
